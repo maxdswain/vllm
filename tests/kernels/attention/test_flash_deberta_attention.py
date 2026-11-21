@@ -12,8 +12,9 @@ from vllm.model_executor.layers.attention.flash_deberta_attention import (
 from vllm.triton_utils import HAS_TRITON
 
 
-def reference_attention(q, k, v, lengths, pos_key, pos_query, span, distance, scale):
-    relative = build_relative_position(q, k, bucket_size=span, max_position=distance)
+def reference_attention(q, k, v, lengths, pos_key, pos_query, relative):
+    span = pos_key.shape[-1] // 2
+    scale = (3 * q.shape[-1]) ** -0.5
     scores = q @ k.transpose(-1, -2)
     index = (relative + span).clamp(0, 2 * span - 1).expand_as(scores)
     scores += pos_key.gather(-1, index)
@@ -44,10 +45,8 @@ def test_fused_deberta_relative_attention_matches_pytorch(dtype, atol, length, s
         for _ in range(2)
     )
     lengths = torch.tensor([length, max(1, length - 5)], device="cuda")
-    scale = (3 * width) ** -0.5
-    actual = flash_deberta_attention(
-        q, k, v, lengths, pos_key, pos_query, scale, span, distance
-    )
+    relative = build_relative_position(q, k, bucket_size=span, max_position=distance)[0]
+    actual = flash_deberta_attention(q, k, v, lengths, pos_key, pos_query, relative)
     expected = reference_attention(
         q.float(),
         k.float(),
@@ -55,9 +54,7 @@ def test_fused_deberta_relative_attention_matches_pytorch(dtype, atol, length, s
         lengths,
         pos_key.float(),
         pos_query.float(),
-        span,
-        distance,
-        scale,
+        relative,
     ).to(dtype)
     valid = torch.arange(length, device="cuda")[None, :] < lengths[:, None]
     torch.testing.assert_close(

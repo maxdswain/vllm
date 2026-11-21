@@ -1088,6 +1088,11 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
 
 class GLiNER2DecideConfig(VerifyAndUpdateConfig):
     @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The padded encoder batch shape depends on the individual prompt lengths.
+        model_config.enforce_eager = True
+
+    @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         if vllm_config.cache_config.enable_prefix_caching:
             logger.info("GLiNER2.5 Decide: disabling prefix caching (no KV cache).")

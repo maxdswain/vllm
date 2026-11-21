@@ -990,38 +990,10 @@ def test_gliner2_batch_encoding_preserves_label_positions(engine_and_renderer):
     ids, positions = strategy._encode_questions(
         "The sky is blue. Email alice@example.com!", questions, None
     )
-    pieces = [
-        "(",
-        "[P]",
-        "q: Choose? [DESCRIPTION] yes: Approve",
-        "(",
-        "[L]",
-        "yes",
-        "[L]",
-        "no",
-        ")",
-        ")",
-        "[SEP_STRUCT]",
-        "(",
-        "[P]",
-        "r: ?",
-        "(",
-        "[L]",
-        "a",
-        "[L]",
-        "b",
-        ")",
-        ")",
-        "[SEP_TEXT]",
-        "the",
-        "sky",
-        "is",
-        "blue",
-        ".",
-        "email",
-        "alice@example.com",
-        "!",
-    ]
+    pieces = ["(", "[P]", "q: Choose? [DESCRIPTION] yes: Approve", "("]
+    pieces += ["[L]", "yes", "[L]", "no", ")", ")", "[SEP_STRUCT]"]
+    pieces += ["(", "[P]", "r: ?", "(", "[L]", "a", "[L]", "b", ")", ")", "[SEP_TEXT]"]
+    pieces += ["the", "sky", "is", "blue", ".", "email", "alice@example.com", "!"]
     expected_ids: list[int] = []
     expected_positions: list[list[int]] = [[], []]
     for index, piece in enumerate(pieces):

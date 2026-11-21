@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
+from itertools import accumulate, chain
 from typing import Any, ClassVar, TypeVar
 
 import numpy as np
@@ -1677,9 +1678,8 @@ class GLiNER2DecideStrategy(ReadStrategy):
             tokens.extend(["(", "[P]", header, "("])
             positions = []
             for option in question.options:
-                tokens.append("[L]")
-                positions.append(len(tokens) - 1)
-                tokens.append(option.name)
+                positions.append(len(tokens))
+                tokens.extend(("[L]", option.name))
             tokens.extend([")", ")"])
             label_positions.append(positions)
         tokens.append("[SEP_TEXT]")
@@ -1687,12 +1687,10 @@ class GLiNER2DecideStrategy(ReadStrategy):
         tokens.extend(token.lower() for token in self.words.findall(text))
 
         encoded = self.tokenizer(tokens, add_special_tokens=False)["input_ids"]
-        ids: list[int] = []
-        offsets = []
-        for piece_ids in encoded:
-            offsets.append(len(ids))
-            ids.extend(piece_ids)
-        return ids, [[offsets[p] for p in positions] for positions in label_positions]
+        offsets = list(accumulate(map(len, encoded), initial=0))
+        return list(chain.from_iterable(encoded)), [
+            [offsets[p] for p in group] for group in label_positions
+        ]
 
     def limits(self) -> DecisionLimits:
         return DecisionLimits(max_questions=64, max_options=26)
@@ -1730,9 +1728,7 @@ class GLiNER2DecideStrategy(ReadStrategy):
             PoolingParams(
                 task="classify",
                 use_activation=False,
-                extra_kwargs={
-                    "label_positions": [pos for group in positions for pos in group]
-                },
+                extra_kwargs={"label_positions": list(chain.from_iterable(positions))},
             ),
             request_id,
             lora_request=lora_request,
@@ -1742,21 +1738,16 @@ class GLiNER2DecideStrategy(ReadStrategy):
             result = output
         if result is None or result.error is not None or result.outputs.data is None:
             raise RuntimeError("GLiNER2.5 Decide returned no classification logits")
-        logits = result.outputs.data
-        reads = []
-        start = 0
-        for index, group in enumerate(positions):
-            end = start + len(group)
-            reads.append(
-                QuestionRead(
-                    probs=label_softmax(logits[start:end]),
-                    label_mass=1.0,
-                    argmax_is_label=True,
-                    input_tokens=len(ids) if index == 0 else 0,
-                )
+        groups = result.outputs.data.split([len(group) for group in positions])
+        return [
+            QuestionRead(
+                probs=label_softmax(logits.tolist()),
+                label_mass=1.0,
+                argmax_is_label=True,
+                input_tokens=len(ids) if index == 0 else 0,
             )
-            start = end
-        return reads
+            for index, logits in enumerate(groups)
+        ]
 
 
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {

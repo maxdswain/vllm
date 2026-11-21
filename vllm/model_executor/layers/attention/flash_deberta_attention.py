@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bidirectional DeBERTa attention, adapted from maxdswain/vllm-gliner
-and Knowledgator/FlashDeBERTa (Apache-2.0).
-"""
+"""Bidirectional DeBERTa attention and Knowledgator/FlashDeBERTa (Apache-2.0)."""
 
 import torch
 
@@ -17,21 +15,19 @@ def _flash_deberta_fwd_kernel(
     V,
     POS_KEY,
     POS_QUERY,
+    REL_POS,
     OUT,
     LENGTHS,
-    q_stride: tl.constexpr,
-    k_stride: tl.constexpr,
-    v_stride: tl.constexpr,
-    pk_stride: tl.constexpr,
-    pq_stride: tl.constexpr,
-    out_stride: tl.constexpr,
+    q_stride,
+    k_stride,
+    v_stride,
+    pk_stride,
+    pq_stride,
+    out_stride,
+    rel_stride,
     scale: tl.constexpr,
     D: tl.constexpr,
     SPAN: tl.constexpr,
-    BUCKETS: tl.constexpr,
-    MAX_DISTANCE: tl.constexpr,
-    HAS_C2P: tl.constexpr,
-    HAS_P2C: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -47,10 +43,8 @@ def _flash_deberta_fwd_kernel(
     K += batch * k_stride[0] + head * k_stride[1]
     V += batch * v_stride[0] + head * v_stride[1]
     OUT += batch * out_stride[0] + head * out_stride[1]
-    if HAS_C2P:
-        POS_KEY += batch * pk_stride[0] + head * pk_stride[1]
-    if HAS_P2C:
-        POS_QUERY += batch * pq_stride[0] + head * pq_stride[1]
+    POS_KEY += batch * pk_stride[0] + head * pk_stride[1]
+    POS_QUERY += batch * pq_stride[0] + head * pq_stride[1]
 
     q = tl.load(
         Q + rows[:, None] * q_stride[2] + dims[None, :] * q_stride[3],
@@ -73,41 +67,36 @@ def _flash_deberta_fwd_kernel(
             other=0,
         )
         scores = tl.dot(q, k, input_precision=DOT_PRECISION) * scale
-        relative = rows[:, None] - keys[None, :]
-        if BUCKETS > 0:
-            mid: tl.constexpr = BUCKETS // 2
-            absolute = tl.where(tl.abs(relative) < mid, mid - 1, tl.abs(relative))
-            log_pos = (
-                tl.ceil(
-                    tl.log(absolute / mid)
-                    / tl.log((MAX_DISTANCE - 1) / mid)
-                    * (mid - 1)
-                )
-                + mid
+        valid = (rows[:, None] < length) & (keys[None, :] < length)
+        # All layers share the encoder's bucket table. HF transposes the p2c gather.
+        rel = tl.load(
+            REL_POS + rows[:, None] * rel_stride[0] + keys[None, :] * rel_stride[1],
+            valid,
+            0,
+        )
+        rev = tl.load(
+            REL_POS + keys[None, :] * rel_stride[0] + rows[:, None] * rel_stride[1],
+            valid,
+            0,
+        )
+        c2p = tl.minimum(tl.maximum(SPAN + rel.to(tl.int32), 0), 2 * SPAN - 1)
+        p2c = tl.minimum(tl.maximum(SPAN - rev.to(tl.int32), 0), 2 * SPAN - 1)
+        scores += (
+            tl.load(
+                POS_KEY + rows[:, None] * pk_stride[2] + c2p * pk_stride[3], valid, 0
             )
-            relative = tl.where(
-                absolute <= mid, relative, log_pos * tl.where(relative > 0, 1, -1)
+            * scale
+        )
+        scores += (
+            tl.load(
+                POS_QUERY + keys[None, :] * pq_stride[2] + p2c * pq_stride[3], valid, 0
             )
-        index = tl.minimum(tl.maximum(relative + SPAN, 0), 2 * SPAN - 1).to(tl.int32)
-        if HAS_C2P:
-            bias = tl.load(
-                POS_KEY + rows[:, None] * pk_stride[2] + index * pk_stride[3],
-                mask=rows[:, None] < length,
-                other=0,
-            )
-            scores += bias * scale
-        if HAS_P2C:
-            # HF gathers with the opposite distance, then transposes the result.
-            bias = tl.load(
-                POS_QUERY + keys[None, :] * pq_stride[2] + index * pq_stride[3],
-                mask=keys[None, :] < length,
-                other=0,
-            )
-            scores += bias * scale
+            * scale
+        )
         scores = tl.where(keys[None, :] < length, scores, -float("inf"))
         next_maximum = tl.maximum(maximum, tl.max(scores, 1))
-        correction = tl.exp2((maximum - next_maximum) * 1.4426950408889634)
-        probabilities = tl.exp2((scores - next_maximum[:, None]) * 1.4426950408889634)
+        correction = tl.exp(maximum - next_maximum)
+        probabilities = tl.exp(scores - next_maximum[:, None])
         accumulator *= correction[:, None]
         accumulator += tl.dot(
             probabilities.to(q.dtype), v, input_precision=DOT_PRECISION
@@ -128,20 +117,19 @@ def flash_deberta_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     seq_lengths: torch.Tensor,
-    pos_key: torch.Tensor | None,
-    pos_query: torch.Tensor | None,
-    sm_scale: float,
-    position_buckets: int,
-    max_relative_distance: int,
+    pos_key: torch.Tensor,
+    pos_query: torch.Tensor,
+    relative_pos: torch.Tensor,
 ) -> torch.Tensor:
-    """Attend within right-padded sequences, with optional c2p/p2c scores.
+    """Attend within right-padded sequences using GLiNER's c2p and p2c scores.
 
     Q/K/V have shape `(batch, heads, length, head_dim)`; position scores have
     shape `(batch, heads, length, 2 * span)`. CPU models use Transformers instead.
     """
     batch, heads, length, width = q.shape
     assert k.shape == v.shape == q.shape
-    span = position_buckets if position_buckets > 0 else max_relative_distance
+    assert relative_pos.shape == (length, length)
+    span = pos_key.shape[-1] // 2
     output = torch.zeros_like(q)
     precision = (
         "tf32x3"
@@ -156,21 +144,19 @@ def flash_deberta_attention(
             v,
             pos_key,
             pos_query,
+            relative_pos,
             output,
             seq_lengths,
             q.stride(),
             k.stride(),
             v.stride(),
-            pos_key.stride() if pos_key is not None else (0, 0, 0, 0),
-            pos_query.stride() if pos_query is not None else (0, 0, 0, 0),
+            pos_key.stride(),
+            pos_query.stride(),
             output.stride(),
-            sm_scale,
+            relative_pos.stride(),
+            (3 * width) ** -0.5,
             width,
             span,
-            position_buckets,
-            max_relative_distance,
-            HAS_C2P=pos_key is not None,
-            HAS_P2C=pos_query is not None,
             BLOCK_D=max(16, triton.next_power_of_2(width)),
             BLOCK_M=32,
             BLOCK_N=32,

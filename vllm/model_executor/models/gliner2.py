@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLiNER2.5 Decide's DeBERTa encoder and classification head."""
 
-from collections.abc import Iterable, Set
+from collections.abc import Set
 from functools import cached_property
 
 import torch
@@ -12,11 +12,14 @@ from transformers.models.deberta_v2.modeling_deberta_v2 import DebertaV2Model
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.pooler.abstract import Pooler
-from vllm.model_executor.models.interfaces_base import VllmModelForPooling
+from vllm.model_executor.models.interfaces_base import VllmModelForPooling, attn_type
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.deberta import FusedDebertaV2Attention
+from vllm.model_executor.models.utils import WeightsMapper
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import PoolingTask
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.pool.metadata import PoolingMetadata
 
 
@@ -35,26 +38,37 @@ class GLiNER2DecidePooler(Pooler):
     def forward(
         self, hidden_states: Tensor, pooling_metadata: PoolingMetadata
     ) -> list[Tensor]:
-        outputs = []
+        indices: list[int] = []
+        counts: list[int] = []
         offset = 0
         for length, params in zip(
             pooling_metadata.prompt_lens.tolist(),
             pooling_metadata.pooling_params,
             strict=True,
         ):
-            row = hidden_states[offset : offset + length]
             # The runner calls the pooler with a synthetic prompt at startup.
             if params.extra_kwargs is None:
-                outputs.append(row.new_zeros(1))
+                counts.append(0)
             else:
                 labels = params.extra_kwargs.get("label_positions")
-                if not labels:
-                    raise ValueError("GLiNER2.5 Decide requires label_positions")
-                outputs.append(self.classifier(row[labels]).flatten())
+                if not labels or any(
+                    not isinstance(i, int) or not 0 <= i < length for i in labels
+                ):
+                    raise ValueError("GLiNER2.5 Decide requires valid label_positions")
+                indices.extend(offset + i for i in labels)
+                counts.append(len(labels))
             offset += length
-        return outputs
+        if not indices:
+            return [hidden_states.new_zeros(1) for _ in counts]
+        index = async_tensor_h2d(indices, hidden_states.device, torch.long)
+        scores = self.classifier(hidden_states.index_select(0, index)).flatten()
+        return [
+            part if part.numel() else scores.new_zeros(1)
+            for part in scores.split(counts)
+        ]
 
 
+@attn_type("encoder_only")
 class Gliner2ForSchemaExtraction(VllmModelForPooling, Base):
     """Serve GLiNER2.5 Decide with the Transformers modeling backend."""
 
@@ -71,14 +85,31 @@ class Gliner2ForSchemaExtraction(VllmModelForPooling, Base):
             )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.pooler = GLiNER2DecidePooler(self.model.config.hidden_size)
-        self.pad_token_id = self.model.config.pad_token_id or 0
+        self.max_batch_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if not current_platform.uses_standalone_cpu_model_runner():
+            self.get_model_state_cls = self._model_state_cls
+
+    @staticmethod
+    def _model_state_cls():
+        from vllm.v1.worker.gpu.input_batch import InputBatch
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+        from vllm.v1.worker.gpu.states import RequestState
+
+        class GLiNER2DecideModelState(DefaultModelState):
+            def prepare_inputs(
+                self, input_batch: InputBatch, req_states: RequestState
+            ) -> dict[str, torch.Tensor | None]:
+                lengths = input_batch.num_scheduled_tokens
+                return {"sequence_lengths_cpu": torch.from_numpy(lengths)}
+
+        return GLiNER2DecideModelState
 
     @cached_property
     def _from_config_kwargs(self) -> dict:
-        encoder_config = DebertaV2Config(**self.config.encoder_config)
-        encoder_config.hidden_dropout_prob = 0.0
-        encoder_config.attention_probs_dropout_prob = 0.0
-        return {"config": encoder_config, "dtype": self.model_config.dtype}
+        return {
+            "config": DebertaV2Config(**self.config.encoder_config),
+            "dtype": self.model_config.dtype,
+        }
 
     def _decorate_for_torch_compile(self) -> None:
         # DeBERTa's embedding mask specializes the padded sequence length.
@@ -89,7 +120,7 @@ class Gliner2ForSchemaExtraction(VllmModelForPooling, Base):
         if not isinstance(model, DebertaV2Model):
             raise TypeError("Expected Transformers' DebertaV2Model")
         for layer in model.encoder.layer:
-            layer.attention.self.__class__ = FusedDebertaV2Attention
+            layer.attention.self = FusedDebertaV2Attention(model.config)
         return model
 
     def forward(
@@ -98,47 +129,69 @@ class Gliner2ForSchemaExtraction(VllmModelForPooling, Base):
         positions: Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: Tensor | None = None,
+        *,
+        sequence_lengths_cpu: Tensor | None = None,
         **kwargs,
     ) -> Tensor:
         if input_ids is None or inputs_embeds is not None:
             raise ValueError(
                 "GLiNER2.5 Decide requires input_ids without inputs_embeds"
             )
-        flat = input_ids.flatten()
-        pos = positions.flatten()
-        # Positions restart at zero for each sequence; the runner can append
-        # zero-position padding after the last real sequence.
-        nonzero = pos.nonzero().flatten()
-        real = int(nonzero[-1]) + 1 if nonzero.numel() else flat.numel()
-        starts = (pos[:real] == 0).nonzero().flatten().tolist()
-        if len(starts) == 1:
-            packed = self.model(input_ids=flat[:real][None], return_dict=False)[0][0]
+        if sequence_lengths_cpu is not None:
+            lengths = sequence_lengths_cpu.tolist()
+        elif positions.is_cpu:
+            # The standalone CPU runner supplies unpadded tokens and does not
+            # support model-specific states. A final zero is a real singleton.
+            starts = (positions.flatten() == 0).nonzero().flatten()
+            lengths = starts.diff(
+                append=starts.new_tensor([input_ids.numel()])
+            ).tolist()
         else:
-            lengths = [b - a for a, b in zip(starts, [*starts[1:], real])]
-            rows = (pos[:real] == 0).cumsum(0) - 1
-            cols = pos[:real]
-            ids = flat.new_full((len(lengths), max(lengths)), self.pad_token_id)
-            ids[rows, cols] = flat[:real]
-            mask = torch.zeros_like(ids)
-            mask[rows, cols] = 1
-            hidden = self.model(input_ids=ids, attention_mask=mask, return_dict=False)[
-                0
-            ]
-            packed = hidden[rows, cols]
-        if packed.shape[0] == flat.shape[0]:
-            return packed
-        return nn.functional.pad(packed, (0, 0, 0, flat.shape[0] - packed.shape[0]))
+            raise ValueError("GLiNER2.5 Decide requires scheduled sequence lengths")
+        total = sum(lengths)
+        tokens = input_ids.flatten()[:total]
+        packed = self._encode(tokens, lengths)
+        padding = input_ids.numel() - total
+        return nn.functional.pad(packed, (0, 0, 0, padding)) if padding else packed
 
-    def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
-        def used_weights():
-            for name, tensor in weights:
-                if name.startswith("encoder."):
-                    yield name.removeprefix("encoder."), tensor
-                elif name.startswith("classifier."):
-                    yield f"pooler.{name}", tensor
+    def _encode(self, tokens: Tensor, lengths: list[int]) -> Tensor:
+        width = max(lengths)
+        # A single long prompt must not inflate a padded batch past the token budget.
+        if len(lengths) > 1 and len(lengths) * width > self.max_batch_tokens:
+            mid = len(lengths) // 2
+            cut = sum(lengths[:mid])
+            return torch.cat(
+                (
+                    self._encode(tokens[:cut], lengths[:mid]),
+                    self._encode(tokens[cut:], lengths[mid:]),
+                )
+            )
+        if min(lengths) == width:
+            ids = tokens.view(len(lengths), width)
+            mask = torch.ones_like(ids, dtype=torch.uint8)
+        else:
+            # Negative IDs distinguish padding from a real token with pad_token_id.
+            ids = nn.utils.rnn.pad_sequence(
+                tokens.split(lengths), batch_first=True, padding_value=-1
+            )
+            # HF's optional convolution subtracts the mask from 1.
+            mask = (ids >= 0).byte()
+            ids = ids.clamp_min_(0)
+        hidden = self.model(input_ids=ids, attention_mask=mask, return_dict=False)[0]
+        if tokens.numel() == ids.numel():
+            return hidden.flatten(0, 1)
+        return torch.cat(
+            [row[:n] for row, n in zip(hidden.unbind(), lengths, strict=True)]
+        )
 
-        loaded = super().load_weights(used_weights())
-        missing = set(dict(self.named_parameters())) - loaded
-        if missing:
-            raise ValueError(f"Missing GLiNER2 Decide weights: {sorted(missing)}")
-        return loaded
+    def _create_hf_to_vllm_mapper(self) -> None:
+        self.hf_to_vllm_mapper = WeightsMapper(
+            orig_to_new_prefix={
+                "encoder.": "model.",
+                "classifier.": "pooler.classifier.",
+                "count_embed.": None,
+                "count_pred.": None,
+                "span_rep.": None,
+            }
+        )
+        self._maybe_apply_model_mapping()
