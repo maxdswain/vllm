@@ -19,6 +19,7 @@ from vllm.model_executor.layers.attention.flash_deberta_attention import (
 from vllm.model_executor.models.interfaces_base import attn_type
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.pooling import EmbeddingMixin
+from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -34,14 +35,6 @@ def deberta_attention_forward(
 ) -> tuple[Tensor, None]:
     """Dispatch to FlashDeBERTa on supported CUDA shapes, otherwise bias-aware SDPA."""
     batch, num_heads, length, width = query.shape
-    if relative_pos is None and module.relative_attention:
-        from transformers.models.deberta_v2.modeling_deberta_v2 import (
-            build_relative_position,
-        )
-
-        relative_pos = build_relative_position(
-            query, key, module.position_buckets, module.max_relative_positions
-        )
     if relative_pos is not None and relative_pos.shape != (1, length, length):
         raise ValueError("DeBERTa requires a shared square relative position table")
     if attention_mask.shape != (batch, 1, length, length):
@@ -49,8 +42,8 @@ def deberta_attention_forward(
     modes = set(module.pos_att_type)
     if not modes <= {"c2p", "p2c"}:
         raise ValueError(f"Unsupported DeBERTa position modes: {module.pos_att_type}")
-    scale = (width * (1 + len(modes))) ** -0.5
-    if module.relative_attention and (rel_embeddings is None or relative_pos is None):
+    scale_factor = 1 + len(modes)
+    if module.relative_attention and rel_embeddings is None:
         raise ValueError("DeBERTa relative attention requires position embeddings")
 
     # This module is only called with the right-padded mask built by _encode.
@@ -63,33 +56,28 @@ def deberta_attention_forward(
         and module.share_att_key
         and modes == {"c2p", "p2c"}
     ):
-        relative = rel_embeddings[: 2 * module.pos_ebd_size].unsqueeze(0)
-
-        def heads(x: Tensor) -> Tensor:
-            return x.unflatten(-1, (num_heads, width)).transpose(1, 2)
-
-        pos_key = query @ heads(module.key_proj(relative)).transpose(-1, -2)
-        pos_query = key @ heads(module.query_proj(relative)).transpose(-1, -2)
+        relative = rel_embeddings[: 2 * module.pos_ebd_size]
+        # Project the shared table to (heads, head_dim, positions) for Q/K.
+        proj_shape = (-1, num_heads, width)
+        pos_key = query @ module.key_proj(relative).view(proj_shape).permute(1, 2, 0)
+        pos_query = key @ module.query_proj(relative).view(proj_shape).permute(1, 2, 0)
         lengths = attention_mask[:, 0, 0].sum(-1, dtype=torch.int32)
         result = flash_deberta_attention(
             query, key, value, lengths, pos_key, pos_query, relative_pos[0]
         )
     else:
+        mask = attention_mask.bool()
         if module.relative_attention and modes:
             bias = module.disentangled_attention_bias(
                 query.flatten(0, 1),
                 key.flatten(0, 1),
                 relative_pos,
                 rel_embeddings,
-                1 + len(modes),
+                scale_factor,
             ).reshape(batch, num_heads, length, length)
-            mask = bias.masked_fill_(
-                ~attention_mask.bool(), torch.finfo(query.dtype).min
-            )
-        else:
-            mask = attention_mask.bool()
+            mask = bias.masked_fill_(~mask, torch.finfo(query.dtype).min)
         result = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=mask, scale=scale
+            query, key, value, attn_mask=mask, scale=(width * scale_factor) ** -0.5
         )
     return result.transpose(1, 2).reshape(batch, length, -1), None
 
@@ -115,11 +103,9 @@ class FusedDebertaV2Attention(DisentangledSelfAttention):
                 "cross-query states, or training"
             )
 
-        def heads(x: Tensor) -> Tensor:
-            return x.unflatten(-1, (self.num_attention_heads, -1)).transpose(1, 2)
-
+        head_shape = (self.num_attention_heads, -1)
         query, key, value = (
-            heads(projection(hidden_states))
+            projection(hidden_states).unflatten(-1, head_shape).transpose(1, 2)
             for projection in (self.query_proj, self.key_proj, self.value_proj)
         )
         return ALL_ATTENTION_FUNCTIONS["vllm_deberta"](
@@ -127,23 +113,16 @@ class FusedDebertaV2Attention(DisentangledSelfAttention):
         )
 
 
+@attn_type("encoder_only")
 class DebertaV2Backbone(Base):
-    """Shared Transformers backbone for standalone DeBERTa and GLiNER2 heads.
-
-    Token type IDs are not accepted by the vLLM pooling runner. This encoder uses
-    the Transformers default (all-zero token type IDs) for every request.
-    """
+    """Adapt vLLM's packed pooling batches to the padded Transformers encoder."""
 
     def __init__(self, *, vllm_config, prefix: str = ""):
-        if (
-            vllm_config.parallel_config.tensor_parallel_size != 1
-            or vllm_config.parallel_config.pipeline_parallel_size != 1
-        ):
+        parallel = vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
             raise ValueError("DeBERTa requires tensor and pipeline parallel size 1")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.max_batch_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        from vllm.platforms import current_platform
-
         if not current_platform.uses_standalone_cpu_model_runner():
             self.get_model_state_cls = self._model_state_cls
 
@@ -153,11 +132,8 @@ class DebertaV2Backbone(Base):
 
         class DebertaModelState(DefaultModelState):
             def prepare_inputs(self, input_batch, req_states) -> dict[str, Tensor]:
-                return {
-                    "sequence_lengths_cpu": torch.from_numpy(
-                        input_batch.num_scheduled_tokens
-                    )
-                }
+                lengths = torch.from_numpy(input_batch.num_scheduled_tokens)
+                return {"sequence_lengths_cpu": lengths}
 
         return DebertaModelState
 
@@ -165,8 +141,7 @@ class DebertaV2Backbone(Base):
         return
 
     def _create_attention_instances(self, prefix: str = "") -> None:
-        # DeBERTa dispatches with its own bias-aware Transformers interface;
-        # there is no KV cache or vLLM Attention instance to allocate.
+        # Disentangled attention needs neither a KV cache nor a vLLM Attention.
         return
 
     def _create_model(self) -> HFDebertaV2Model:
@@ -206,50 +181,40 @@ class DebertaV2Backbone(Base):
         total = sum(lengths)
         if not lengths or min(lengths) < 1 or total > tokens.shape[0]:
             raise ValueError("DeBERTa requires positive sequence lengths within input")
-        packed = self._encode(tokens[:total], lengths, is_embeds=input_ids is None)
+        packed = self._encode(tokens[:total], lengths)
         padding = tokens.shape[0] - total
         return F.pad(packed, (0, 0, 0, padding)) if padding else packed
 
-    def _encode(self, tokens: Tensor, lengths: list[int], *, is_embeds: bool) -> Tensor:
-        width = max(lengths)
-        if len(lengths) > 1 and len(lengths) * width > self.max_batch_tokens:
+    def _encode(self, tokens: Tensor, lengths: list[int]) -> Tensor:
+        batch, width = len(lengths), max(lengths)
+        if batch > 1 and batch * width > self.max_batch_tokens:
             mid = len(lengths) // 2
             cut = sum(lengths[:mid])
-            return torch.cat(
-                (
-                    self._encode(tokens[:cut], lengths[:mid], is_embeds=is_embeds),
-                    self._encode(tokens[cut:], lengths[mid:], is_embeds=is_embeds),
-                )
-            )
-        if min(lengths) == width:
-            padded = tokens.reshape(len(lengths), width, *tokens.shape[1:])
-            mask = torch.ones(
-                (len(lengths), width), dtype=torch.uint8, device=tokens.device
-            )
+            left = self._encode(tokens[:cut], lengths[:mid])
+            right = self._encode(tokens[cut:], lengths[mid:])
+            return torch.cat((left, right))
+        uniform = tokens.shape[0] == batch * width
+        if uniform:
+            padded = tokens.unflatten(0, (batch, width))
+            mask = tokens.new_ones((batch, width), dtype=torch.uint8)
         else:
             padded = torch.nn.utils.rnn.pad_sequence(
-                tokens.split(lengths), batch_first=True, padding_value=0
+                tokens.split(lengths), batch_first=True
             )
-            mask = (
-                torch.arange(width, device=tokens.device)[None, :]
-                < async_tensor_h2d(lengths, tokens.device, torch.long)[:, None]
-            ).byte()
-        inputs = {"inputs_embeds" if is_embeds else "input_ids": padded}
-        # HF's top-level forward retains every layer for optional z-step refinement.
-        # Pooling consumes only the final layer and does not run refinement steps.
+            sizes = async_tensor_h2d(lengths, tokens.device, torch.long)
+            mask = (torch.arange(width, device=tokens.device) < sizes[:, None]).byte()
+        inputs = {"input_ids" if tokens.ndim == 1 else "inputs_embeds": padded}
+        # Bypass HF's z-step refinement, which retains every layer's output.
         embedded = self.model.embeddings(**inputs, mask=mask)
         hidden = self.model.encoder(
             embedded, mask, output_hidden_states=False, return_dict=False
         )[0]
-        if tokens.shape[0] == padded.shape[0] * padded.shape[1]:
+        if uniform:
             return hidden.flatten(0, 1)
-        return torch.cat(
-            [row[:n] for row, n in zip(hidden.unbind(), lengths, strict=True)]
-        )
+        return torch.cat([row[:n] for row, n in zip(hidden, lengths, strict=True)])
 
 
-@attn_type("encoder_only")
-class DebertaV2Model(EmbeddingMixin, DebertaV2Backbone):
+class DebertaV2Model(DebertaV2Backbone, EmbeddingMixin):
     """Standalone DeBERTa with the Transformers backend's embedding pooler."""
 
     # Microsoft also publishes a separate pretraining generator in a .bin file.
