@@ -383,9 +383,7 @@ vllm serve vllm-sr/d3
 
 [GLiNER2.5 Decide](https://huggingface.co/fastino/GLiNER2.5-Decide) uses a
 bidirectional DeBERTa-v2 encoder and a classification head to score all questions
-in one forward pass. The Transformers modeling backend uses fused relative-position
-attention on CUDA and Transformers attention on CPU. vLLM serves the English
-checkpoint as a pooling model.
+in one forward pass.
 
 ```bash
 vllm serve fastino/GLiNER2.5-Decide

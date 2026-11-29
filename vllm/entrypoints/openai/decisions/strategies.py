@@ -152,6 +152,8 @@ def state_text(state: Any) -> str:
 class ReadStrategy(ABC):
     #: The engine task reads run as.
     task: ClassVar[SupportedTask] = "generate"
+    #: Opt pooling strategies into /v1/decisions and /v1/systemone.
+    serves_pooling_decisions: ClassVar[bool] = False
     #: The modalities a request may attach media of.
     modalities: frozenset[str] = frozenset()
     #: Whether read_joint answers several questions from one canvas.
@@ -1642,6 +1644,7 @@ class SlotLMStrategy(NextTokenStrategy):
 
 class GLiNER2DecideStrategy(ReadStrategy):
     task: ClassVar[SupportedTask] = "classify"
+    serves_pooling_decisions = True
 
     def __init__(self, context: ReadContext):
         super().__init__(context)

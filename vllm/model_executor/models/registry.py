@@ -309,8 +309,8 @@ _TOKEN_CLASSIFICATION_MODELS = {
 
 _SEQUENCE_CLASSIFICATION_MODELS = {
     "BertForSequenceClassification": ("bert", "BertForSequenceClassification"),
-    "Gliner2ForSchemaExtraction": ("gliner2", "Gliner2ForSchemaExtraction"),
     "GPT2ForSequenceClassification": ("gpt2", "GPT2ForSequenceClassification"),
+    "Gliner2ForSchemaExtraction": ("gliner2", "Gliner2ForSchemaExtraction"),
     "GteForSequenceClassification": ("bert_with_rope", "GteForSequenceClassification"),
     "GteNewForSequenceClassification": (
         "bert_with_rope",
@@ -859,6 +859,8 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
 }
 
 _TRANSFORMERS_BACKEND_MODELS = {
+    # DeBERTa's disentangled relative bias requires a dedicated dispatcher.
+    "DebertaV2Model": ("transformers.deberta", "DebertaV2Model"),
     # Text generation models
     "TransformersForCausalLM": ("transformers", "TransformersForCausalLM"),
     "TransformersMoEForCausalLM": ("transformers", "TransformersMoEForCausalLM"),

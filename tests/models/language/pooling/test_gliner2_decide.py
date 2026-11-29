@@ -7,13 +7,20 @@ from dataclasses import replace
 import pytest
 import requests
 import torch
-from transformers import DebertaV2Config, DebertaV2Model
+from transformers import AutoTokenizer, DebertaV2Config, DebertaV2Model
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from tests.utils import RemoteOpenAIServer
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.gliner2 import Gliner2ForSchemaExtraction
-from vllm.model_executor.models.transformers.deberta import FusedDebertaV2Attention
+from vllm.model_executor.models.transformers.deberta import (
+    DebertaV2Model as VllmDebertaV2Model,
+)
+from vllm.model_executor.models.transformers.deberta import (
+    FusedDebertaV2Attention,
+    deberta_attention_forward,
+)
 from vllm.pooling_params import PoolingParams
 from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
@@ -117,7 +124,7 @@ def test_decide_cpu_batch_keeps_bidirectional_sequences_separate(tmp_path, dist_
     ],
 )
 def test_backend_deberta_relative_attention_matches_transformers(
-    tmp_path, dist_init, device, dtype, conv_kernel_size
+    tmp_path, dist_init, monkeypatch, device, dtype, conv_kernel_size
 ):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
@@ -157,11 +164,17 @@ def test_backend_deberta_relative_attention_matches_transformers(
             .to(device=device, dtype=dtype)
             .eval()
         )
-    assert all(
-        isinstance(layer.attention.self, FusedDebertaV2Attention)
-        for layer in model.model.encoder.layer
-    )
     reference = DebertaV2Model(config).to(device=device, dtype=dtype).eval()
+    assert isinstance(
+        model.model.encoder.layer[0].attention.self, FusedDebertaV2Attention
+    )
+    dispatched = []
+
+    def spy(*args, **kwargs):
+        dispatched.append(args[1].device.type)
+        return deberta_attention_forward(*args, **kwargs)
+
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, "vllm_deberta", spy)
     model.load_weights((f"encoder.{k}", v) for k, v in reference.state_dict().items())
     process_weights_after_loading(model, model_config, torch.device(device))
 
@@ -180,6 +193,108 @@ def test_backend_deberta_relative_attention_matches_transformers(
         1e-5 if device == "cpu" else {torch.float32: 3e-3, torch.bfloat16: 3e-2}[dtype]
     )
     torch.testing.assert_close(actual, expected[valid], atol=atol, rtol=atol)
+    assert dispatched == [device] * config.num_hidden_layers
+
+
+@pytest.mark.parametrize(
+    "modes,share_att_key,relative_attention",
+    [
+        (["c2p", "p2c"], False, True),
+        (["c2p"], False, True),
+        (["p2c"], True, True),
+        ([], False, True),
+        ([], False, False),
+    ],
+)
+def test_standalone_deberta_dispatches_and_matches_transformers(
+    tmp_path, dist_init, monkeypatch, modes, share_att_key, relative_attention
+):
+    config = DebertaV2Config(
+        vocab_size=32,
+        hidden_size=16,
+        num_attention_heads=4,
+        num_hidden_layers=1,
+        intermediate_size=32,
+        max_position_embeddings=32,
+        relative_attention=relative_attention,
+        pos_att_type=modes,
+        share_att_key=share_att_key,
+        position_biased_input=False,
+        type_vocab_size=0,
+        hidden_dropout_prob=0.0,
+        attention_probs_dropout_prob=0.0,
+    )
+    config.save_pretrained(tmp_path)
+    model_config = ModelConfig(model=str(tmp_path), dtype="float32", runner="pooling")
+    vllm_config = VllmConfig(model_config=model_config)
+    with set_current_vllm_config(vllm_config):
+        model = VllmDebertaV2Model(vllm_config=vllm_config).eval()
+    reference = DebertaV2Model(config).eval()
+    model.load_weights(reference.state_dict().items())
+    process_weights_after_loading(model, model_config, torch.device("cpu"))
+    dispatched = []
+
+    def spy(*args, **kwargs):
+        dispatched.append(True)
+        return deberta_attention_forward(*args, **kwargs)
+
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, "vllm_deberta", spy)
+    ids = torch.tensor([[1, 2, 3, 4], [5, 6, 0, 0]])
+    valid = ids.ne(0)
+    with torch.inference_mode():
+        actual = model(
+            input_ids=ids[valid],
+            positions=valid.cumsum(1)[valid] - 1,
+            sequence_lengths_cpu=torch.tensor([4, 2]),
+        )
+        expected = reference(input_ids=ids, attention_mask=valid.long())
+    torch.testing.assert_close(
+        actual, expected.last_hidden_state[valid], atol=1e-5, rtol=1e-5
+    )
+    assert len(dispatched) == config.num_hidden_layers
+
+    with torch.inference_mode():
+        embeds = reference.get_input_embeddings()(ids)
+        embeds[0, 0, 0] = -1
+        embedded = model(
+            input_ids=None,
+            inputs_embeds=embeds[valid],
+            positions=valid.cumsum(1)[valid] - 1,
+            sequence_lengths_cpu=torch.tensor([4, 2]),
+        )
+        expected_embedded = reference(
+            inputs_embeds=embeds, attention_mask=valid.long()
+        ).last_hidden_state
+    torch.testing.assert_close(embedded, expected_embedded[valid], atol=1e-5, rtol=1e-5)
+
+
+def test_standalone_deberta_public_embed_keeps_prompts_independent(vllm_runner):
+    model = "microsoft/deberta-v3-xsmall"
+    reference = DebertaV2Model.from_pretrained(model, dtype=torch.float32).eval()
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    prompts = ["Barack Obama was born in Hawaii.", "Hello!"]
+    with torch.inference_mode():
+        expected = [
+            reference(**tokenizer(text, return_tensors="pt")).last_hidden_state[0, 0]
+            for text in prompts
+        ]
+    del reference
+    with vllm_runner(
+        model,
+        runner="pooling",
+        model_impl="transformers",
+        dtype="float32",
+        max_model_len=32,
+    ) as runner:
+        outputs = runner.llm.embed(prompts, use_tqdm=False)
+    for output, embedding in zip(outputs, expected, strict=True):
+        # The default embedding pooler L2-normalizes the first token.
+        torch.testing.assert_close(
+            torch.tensor(output.outputs.embedding),
+            torch.nn.functional.normalize(embedding, dim=0),
+            atol=1e-4,
+            rtol=1e-4,
+        )
 
 
 def test_decide_scores_a_real_checkpoint(vllm_runner):

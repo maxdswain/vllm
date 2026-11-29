@@ -12,7 +12,6 @@ from vllm.tasks import SupportedTask
 
 from .serving import OpenAIServingDecisions
 from .strategies import (
-    GLiNER2DecideStrategy,
     ReadContext,
     ReadStrategy,
     select_read_strategy,
@@ -50,7 +49,7 @@ def init_decisions_state(
         logger.warning("/v1/systemone and /v1/decisions are off: %s", e)
         return None
 
-    if strategy.task == "generate" or isinstance(strategy, GLiNER2DecideStrategy):
+    if strategy.task == "generate" or strategy.serves_pooling_decisions:
         state.openai_serving_decisions = OpenAIServingDecisions(
             state.openai_serving_models,
             strategy,
