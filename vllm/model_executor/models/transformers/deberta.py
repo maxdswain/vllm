@@ -11,6 +11,7 @@ from transformers.models.deberta_v2.modeling_deberta_v2 import (
 )
 from transformers.models.deberta_v2.modeling_deberta_v2 import (
     DisentangledSelfAttention,
+    make_log_bucket_position,
 )
 
 from vllm.model_executor.layers.attention.flash_deberta_attention import (
@@ -123,6 +124,18 @@ class DebertaV2Backbone(Base):
             raise ValueError("DeBERTa requires tensor and pipeline parallel size 1")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.max_batch_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        encoder = self.model.encoder
+        buckets = None
+        if encoder.relative_attention and encoder.position_buckets > 0:
+            # HF's log bucketing uses CPU scalars. Cache one ID per signed offset.
+            limit = self.model_config.max_model_len
+            with torch.device("cpu"):
+                offsets = torch.arange(1 - limit, limit)
+                buckets = make_log_bucket_position(
+                    offsets, encoder.position_buckets, encoder.max_relative_positions
+                ).long()
+            buckets = buckets.to(self.model.device)
+        self.register_buffer("relative_buckets", buckets, persistent=False)
         if not current_platform.uses_standalone_cpu_model_runner():
             self.get_model_state_cls = self._model_state_cls
 
@@ -206,8 +219,18 @@ class DebertaV2Backbone(Base):
         inputs = {"input_ids" if tokens.ndim == 1 else "inputs_embeds": padded}
         # Bypass HF's z-step refinement, which retains every layer's output.
         embedded = self.model.embeddings(**inputs, mask=mask)
+        relative_pos = None
+        if self.relative_buckets is not None:
+            center = self.relative_buckets.numel() // 2
+            offsets = self.relative_buckets[center + 1 - width : center + width]
+            # Row q holds the buckets for q - k in ascending key order.
+            relative_pos = offsets.unfold(0, width, 1).flip([-1]).unsqueeze(0)
         hidden = self.model.encoder(
-            embedded, mask, output_hidden_states=False, return_dict=False
+            embedded,
+            mask,
+            relative_pos=relative_pos,
+            output_hidden_states=False,
+            return_dict=False,
         )[0]
         if uniform:
             return hidden.flatten(0, 1)

@@ -168,23 +168,26 @@ def test_backend_deberta_relative_attention_matches_transformers(
     assert isinstance(
         model.model.encoder.layer[0].attention.self, FusedDebertaV2Attention
     )
-    dispatched = []
+    relative_positions = []
 
     def spy(*args, **kwargs):
-        dispatched.append(args[1].device.type)
+        relative_positions.append(args[5])
         return deberta_attention_forward(*args, **kwargs)
 
     monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, "vllm_deberta", spy)
     model.load_weights((f"encoder.{k}", v) for k, v in reference.state_dict().items())
     process_weights_after_loading(model, model_config, torch.device(device))
 
-    ids = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 0, 0]], device=device)
-    valid = ids.ne(0)
+    # Cover both signs of every bucket transition up to the maximum prompt length.
+    width = config.max_position_embeddings
+    ids = torch.randint(config.vocab_size, (2, width), device=device)
+    lengths = torch.tensor([width, 3])
+    valid = torch.arange(width, device=device) < lengths.to(device)[:, None]
     with torch.inference_mode():
         actual = model(
             input_ids=ids[valid],
             positions=valid.cumsum(1)[valid] - 1,
-            sequence_lengths_cpu=torch.tensor([5, 3]),
+            sequence_lengths_cpu=lengths,
         )
         expected = reference(
             input_ids=ids, attention_mask=valid.long()
@@ -193,7 +196,10 @@ def test_backend_deberta_relative_attention_matches_transformers(
         1e-5 if device == "cpu" else {torch.float32: 3e-3, torch.bfloat16: 3e-2}[dtype]
     )
     torch.testing.assert_close(actual, expected[valid], atol=atol, rtol=atol)
-    assert dispatched == [device] * config.num_hidden_layers
+    expected_positions = reference.encoder.get_rel_pos(ids.unsqueeze(-1))
+    assert len(relative_positions) == config.num_hidden_layers
+    for positions in relative_positions:
+        torch.testing.assert_close(positions, expected_positions, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -326,7 +332,9 @@ def test_decide_serves_both_endpoints_with_default_flags():
     model = "fastino/GLiNER2.5-Decide"
     state = "Please cancel my subscription."
     question = {"type": "choice", "instructions": "What does the customer want?"}
-    with RemoteOpenAIServer(model, []) as server:
+    with RemoteOpenAIServer(
+        model, [], env_dict={"VLLM_GPU_SYNC_CHECK": "error"}
+    ) as server:
         for endpoint, payload in (
             (
                 "decisions",
