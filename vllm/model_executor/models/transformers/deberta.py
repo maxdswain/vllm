@@ -14,12 +14,14 @@ from transformers.models.deberta_v2.modeling_deberta_v2 import (
     make_log_bucket_position,
 )
 
+from vllm import envs
 from vllm.model_executor.layers.attention.flash_deberta_attention import (
     flash_deberta_attention,
 )
 from vllm.model_executor.models.interfaces_base import attn_type
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.pooling import EmbeddingMixin
+from vllm.model_executor.offloader.base import NoopOffloader
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -58,10 +60,15 @@ def deberta_attention_forward(
         and modes == {"c2p", "p2c"}
     ):
         relative = rel_embeddings[: 2 * module.pos_ebd_size]
-        # Project the shared table to (heads, head_dim, positions) for Q/K.
-        proj_shape = (-1, num_heads, width)
-        pos_key = query @ module.key_proj(relative).view(proj_shape).permute(1, 2, 0)
-        pos_query = key @ module.query_proj(relative).view(proj_shape).permute(1, 2, 0)
+
+        # Batch by head, not by (batch, head), so bmm doesn't copy the position table.
+        def position_scores(states: Tensor, projected: Tensor) -> Tensor:
+            rows = states.transpose(0, 1).flatten(1, 2)
+            weights = projected.view(-1, num_heads, width).permute(1, 2, 0)
+            return rows.bmm(weights).unflatten(1, (batch, length)).transpose(0, 1)
+
+        pos_key = position_scores(query, module.key_proj(relative))
+        pos_query = position_scores(key, module.query_proj(relative))
         lengths = attention_mask[:, 0, 0].sum(-1, dtype=torch.int32)
         result = flash_deberta_attention(
             query, key, value, lengths, pos_key, pos_query, relative_pos[0]
@@ -149,6 +156,17 @@ class DebertaV2Backbone(Base):
                 return {"sequence_lengths_cpu": lengths}
 
         return DebertaModelState
+
+    def recursive_replace(self) -> None:
+        # For ordinary single-GPU inference the HF layers already run the same GEMMs.
+        if (
+            not current_platform.is_cuda()
+            or self.quant_config
+            or self.vllm_config.lora_config
+            or envs.VLLM_BATCH_INVARIANT
+            or not isinstance(self._offloader(), NoopOffloader)
+        ):
+            super().recursive_replace()
 
     def _decorate_for_torch_compile(self) -> None:
         return
