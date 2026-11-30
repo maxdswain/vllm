@@ -606,7 +606,6 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
 _EMBEDDING_EXAMPLE_MODELS = {
     # [Text-only]
     "BertModel": _HfExamplesInfo("BAAI/bge-base-en-v1.5"),
-    "DebertaV2Model": _HfExamplesInfo("microsoft/deberta-v3-xsmall"),
     "BertForMaskedLM": _HfExamplesInfo("google-bert/bert-base-uncased"),
     "BertSpladeSparseEmbeddingModel": _HfExamplesInfo(
         "naver/splade-v3",
@@ -1924,6 +1923,11 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
 
 _TRANSFORMERS_BACKEND_MODELS = {
     "TransformersEmbeddingModel": _HfExamplesInfo("BAAI/bge-base-en-v1.5"),
+    "TransformersPaddedEmbeddingModel": _HfExamplesInfo(
+        "microsoft/deberta-v3-xsmall",
+        extras={"deberta-v1": "microsoft/deberta-base"},
+    ),
+    "TransformersForTokenClassification": _HfExamplesInfo("vllm-project/NeuroBERT-NER"),
     "TransformersForSequenceClassification": _HfExamplesInfo(
         "vllm/xlm-roberta-base-language-detection",
     ),

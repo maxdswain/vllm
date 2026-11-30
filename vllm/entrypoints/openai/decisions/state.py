@@ -11,11 +11,7 @@ from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 
 from .serving import OpenAIServingDecisions
-from .strategies import (
-    ReadContext,
-    ReadStrategy,
-    select_read_strategy,
-)
+from .strategies import ReadContext, ReadStrategy, select_read_strategy
 
 logger = init_logger(__name__)
 

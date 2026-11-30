@@ -66,7 +66,7 @@ def interface_call(forward: Callable) -> ast.Call | None:
 
 
 def _resolve(node: ast.expr, module: nn.Module) -> object:
-    """The value of `node` on `module`, for literals and `self.<attr>`."""
+    """The value of `node` on `module`, for literals and scale expressions."""
     if isinstance(node, ast.Constant):
         return node.value
     if (
@@ -75,6 +75,20 @@ def _resolve(node: ast.expr, module: nn.Module) -> object:
         and node.value.id == "self"
     ):
         return getattr(module, node.attr, None)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        operand = _resolve(node.operand, module)
+        if isinstance(operand, (int, float)) and not isinstance(operand, bool):
+            return -operand
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+        base = _resolve(node.left, module)
+        exponent = _resolve(node.right, module)
+        if (
+            isinstance(base, (int, float))
+            and not isinstance(base, bool)
+            and isinstance(exponent, (int, float))
+            and not isinstance(exponent, bool)
+        ):
+            return base**exponent
     return None
 
 
@@ -130,10 +144,15 @@ class AttentionFuser(BaseFuser):
             setattr(module, self.s_aux_expr.attr, sinks_param)
         return module
 
-    def layer_index(self, module: nn.Module) -> int | None:
-        """The layer `module` computes attention for, if it declares one."""
+    def layer_index(self, module: nn.Module, prefix: str = "") -> int | None:
+        """The declared index, or one path index for bidirectional attention."""
         layer_idx = getattr(module, "layer_idx", None)
-        return layer_idx if isinstance(layer_idx, int) else None
+        if isinstance(layer_idx, int):
+            return layer_idx
+        if getattr(module, "is_causal", True) is not False:
+            return None
+        indices = [int(name) for name in prefix.split(".") if name.isdigit()]
+        return indices[0] if len(indices) == 1 else None
 
     def scale(self, module: nn.Module) -> float | None:
         """The softmax scale `module` passes to the interface, or `None`."""

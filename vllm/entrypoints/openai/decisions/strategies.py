@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
-from itertools import accumulate, chain
+from itertools import accumulate
 from typing import Any, ClassVar, TypeVar
 
 import numpy as np
@@ -49,6 +49,7 @@ from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import HfTokenizer
+from vllm.utils.collection_utils import flatten_2d_lists
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
@@ -1664,10 +1665,10 @@ class GLiNER2DecideStrategy(ReadStrategy):
         state: str,
         questions: list[Question],
         instructions: str | None,
-    ) -> tuple[list[int], list[list[int]]]:
-        """Build the schema/text prompt and locate each label token."""
+    ) -> tuple[list[int], list[int]]:
+        """Build the schema/text prompt and locate each label token in option order."""
         tokens: list[str] = []
-        label_positions: list[list[int]] = []
+        label_positions: list[int] = []
         for question in questions:
             if tokens:
                 tokens.append("[SEP_STRUCT]")
@@ -1679,21 +1680,17 @@ class GLiNER2DecideStrategy(ReadStrategy):
                 if option.description is not None:
                     header += f" [DESCRIPTION] {option.name}: {option.description}"
             tokens.extend(["(", "[P]", header, "("])
-            positions = []
             for option in question.options:
-                positions.append(len(tokens))
+                label_positions.append(len(tokens))
                 tokens.extend(("[L]", option.name))
             tokens.extend([")", ")"])
-            label_positions.append(positions)
         tokens.append("[SEP_TEXT]")
         text = state if state.endswith((".", "!", "?")) else state + "."
         tokens.extend(token.lower() for token in self.words.findall(text))
 
         encoded = self.tokenizer(tokens, add_special_tokens=False)["input_ids"]
         offsets = list(accumulate(map(len, encoded), initial=0))
-        return list(chain.from_iterable(encoded)), [
-            [offsets[p] for p in group] for group in label_positions
-        ]
+        return flatten_2d_lists(encoded), [offsets[p] for p in label_positions]
 
     def limits(self) -> DecisionLimits:
         return DecisionLimits(max_questions=64, max_options=26)
@@ -1731,7 +1728,7 @@ class GLiNER2DecideStrategy(ReadStrategy):
             PoolingParams(
                 task="classify",
                 use_activation=False,
-                extra_kwargs={"label_positions": list(chain.from_iterable(positions))},
+                extra_kwargs={"label_positions": positions},
             ),
             request_id,
             lora_request=lora_request,
@@ -1741,7 +1738,7 @@ class GLiNER2DecideStrategy(ReadStrategy):
             result = output
         if result is None or result.error is not None or result.outputs.data is None:
             raise RuntimeError("GLiNER2.5 Decide returned no classification logits")
-        groups = result.outputs.data.split([len(group) for group in positions])
+        groups = result.outputs.data.split([len(q.options) for q in questions])
         return [
             QuestionRead(
                 probs=label_softmax(logits.tolist()),

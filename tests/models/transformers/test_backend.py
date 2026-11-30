@@ -840,6 +840,16 @@ def test_attention_layer_index_is_the_modules_own():
     assert all(f.validate(a, None) for f, a in zip(fusers, attentions))
 
 
+def test_attention_without_layer_index_needs_one_path_index():
+    """DistilBERT falls back only for a single unambiguous path component."""
+    attention = build_model("distilbert").transformer.layer[0].attention
+    fuser = AttentionFuser.match(None, attention)
+    assert fuser is not None
+    assert fuser.layer_index(attention) is None
+    assert fuser.layer_index(attention, "transformer.layer.0.attention") == 0
+    assert fuser.layer_index(attention, "transformer.layer.0.attention.1") is None
+
+
 def test_attention_dispatch_is_required():
     """Models selected by the permissive registry fail clearly without dispatch."""
     model = SimpleNamespace(
@@ -881,6 +891,14 @@ def test_attention_scale_is_the_argument_not_the_attribute():
     fuser = AttentionFuser.match(None, attention)
     assert fuser is not None
     assert fuser.scale(attention) == 1.0 != attention.scaling
+
+
+def test_attention_scale_resolves_arithmetic():
+    """ModernBERT hands the interface a computed `self.head_dim**-0.5`."""
+    attention = build_model("modernbert", pad_token_id=0).layers[0].attn
+    fuser = AttentionFuser.match(None, attention)
+    assert fuser is not None
+    assert fuser.scale(attention) == attention.head_dim**-0.5
 
 
 def test_attention_scale_rejects_unresolvable_expression():
@@ -1260,3 +1278,156 @@ def test_converted_weight_with_no_module_is_left_to_the_loader():
 
     up_gate = torch.cat([layer.up_proj.weight, layer.gate_proj.weight])
     torch.testing.assert_close(up_gate, ff_proj)
+
+
+def test_padded_deberta_v1_fallback_keeps_requests_independent(tmp_path, dist_init):
+    """DeBERTa-v1 needs HF positional and disentangled attention, not packed v2."""
+    from transformers import DebertaConfig, DebertaModel
+
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.models.transformers import (
+        TransformersPaddedEmbeddingModel,
+    )
+
+    config = DebertaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_hidden_layers=2,
+        intermediate_size=64,
+        max_position_embeddings=32,
+        relative_attention=True,
+        pos_att_type=["p2c", "c2p"],
+        position_biased_input=True,
+        type_vocab_size=0,
+        hidden_dropout_prob=0.0,
+        attention_probs_dropout_prob=0.0,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(731)
+        reference = DebertaModel(config).eval()
+    reference.save_pretrained(tmp_path)
+    model_config = ModelConfig(model=str(tmp_path), dtype="float32", runner="pooling")
+    assert model_config.architecture == "TransformersPaddedEmbeddingModel"
+    assert model_config.pooler_config is not None
+    assert model_config.pooler_config.seq_pooling_type == "CLS"
+    vllm_config = VllmConfig(model_config=model_config)
+    # [32, 3, 1] fits as scheduled (36), not as a padded batch (96).
+    vllm_config.scheduler_config.max_num_batched_tokens = 40
+    with set_current_vllm_config(vllm_config):
+        model = TransformersPaddedEmbeddingModel(vllm_config=vllm_config).eval()
+    assert isinstance(model.model, DebertaModel)
+    assert model.model.encoder.relative_attention
+    assert model.model.embeddings.position_embeddings is not None
+    model.load_weights(reference.state_dict().items())
+    process_weights_after_loading(model, model_config, torch.device("cpu"))
+
+    rows = [torch.arange(1, 33), torch.tensor([33, 34, 35]), torch.tensor([36])]
+    lengths = torch.tensor([len(row) for row in rows])
+    total = lengths.sum().item()
+    ids = torch.cat([*rows, torch.zeros(2, dtype=torch.long)])
+    positions = torch.cat(
+        [torch.arange(len(row)) for row in rows] + [torch.zeros(2, dtype=torch.long)]
+    )
+    with torch.inference_mode():
+        actual = model(
+            input_ids=ids,
+            positions=positions,
+            sequence_lengths_cpu=lengths,
+        )
+        expected = torch.cat(
+            [reference(input_ids=row[None]).last_hidden_state[0] for row in rows]
+        )
+        # No explicit lengths on CPU: reconstruct them from each position-zero.
+        reconstructed = model(input_ids=ids[:-2], positions=positions[:-2])
+    torch.testing.assert_close(actual[:total], expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(reconstructed, expected, atol=1e-5, rtol=1e-5)
+    assert torch.count_nonzero(actual[total:]) == 0
+
+    # A separate padded HF batch must produce the same output for every request.
+    padded = torch.nn.utils.rnn.pad_sequence(rows, batch_first=True)
+    mask = torch.arange(padded.shape[1])[None] < lengths[:, None]
+    with torch.inference_mode():
+        hf_padded = reference(input_ids=padded, attention_mask=mask).last_hidden_state
+    torch.testing.assert_close(actual[:total], hf_padded[mask], atol=1e-5, rtol=1e-5)
+
+
+def _token_classifier_model_class(model: nn.Module) -> str:
+    return type(model).__name__
+
+
+@pytest.mark.parametrize("model_name", ["modernbert", "distilbert"])
+def test_transformers_token_classify_matches_hf(
+    model_name, tmp_path, vllm_runner, monkeypatch
+):
+    """Packed raw and activated token scores match independent HF inference."""
+    from transformers import AutoModelForTokenClassification
+
+    from vllm.config import PoolerConfig
+    from vllm.pooling_params import PoolingParams
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_CPU_KVCACHE_SPACE", "1")
+    extra = (
+        dict(
+            local_attention=8,
+            layer_types=["full_attention", "sliding_attention"],
+            bos_token_id=2,
+            cls_token_id=2,
+            eos_token_id=3,
+            sep_token_id=3,
+        )
+        if model_name == "modernbert"
+        else dict(hidden_dim=256)
+    )
+    config = AutoConfig.for_model(
+        model_name,
+        vocab_size=32,
+        pad_token_id=0,
+        num_labels=3,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        max_position_embeddings=128,
+        **extra,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(731)
+        reference = AutoModelForTokenClassification.from_config(config).eval()
+    reference.save_pretrained(tmp_path)
+    tokens = [[2, 5, 6, 3], [2, 7, 8, 9, 5, 6, 7, 8, 9, 5, 6, 7, 3]]
+    with torch.inference_mode():
+        logits = [reference(torch.tensor([ids])).logits[0] for ids in tokens]
+
+    with vllm_runner(
+        str(tmp_path),
+        model_impl="transformers",
+        skip_tokenizer_init=True,
+        runner="pooling",
+        pooler_config=PoolerConfig(task="token_classify"),
+        dtype="float32",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=4,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=False,
+    ) as runner:
+        assert runner.llm.llm_engine.model_config.using_transformers_backend()
+        assert runner.apply_model(_token_classifier_model_class) == [
+            "TransformersForTokenClassification"
+        ]
+        outputs = runner.llm.encode(
+            tokens,
+            pooling_task="token_classify",
+            pooling_params=[PoolingParams(use_activation=v) for v in (False, True)],
+            use_tqdm=False,
+        )
+        for ids, output, expected in zip(
+            tokens, outputs, (logits[0], logits[1].softmax(-1)), strict=True
+        ):
+            assert output.prompt_token_ids == ids
+            torch.testing.assert_close(
+                output.outputs.data, expected, rtol=3e-4, atol=3e-4
+            )
